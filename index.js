@@ -6,6 +6,8 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   downloadMediaMessage
 } from '@whiskeysockets/baileys';
+// namespace só para detectar funções que dependem da versão instalada do Baileys (um import nomeado inexistente derrubaria o processo)
+import * as BaileysNs from '@whiskeysockets/baileys';
 import express from 'express';
 import cors from 'cors';
 import QRCode from 'qrcode';
@@ -170,6 +172,57 @@ function logEvent(info) {
   recentEvents.unshift({ time: new Date().toISOString(), ...info });
   if (recentEvents.length > 100) recentEvents.pop();
 }
+
+
+// ==== WA_VERSION_START
+// Versão do WhatsApp Web usada na conexão. Desde ~30/11/2026 o WhatsApp recusa versões antigas, e
+// fetchLatestBaileysVersion() só lê uma constante do repositório do Baileys (pode devolver uma versão já recusada).
+// fetchLatestWaWebVersion() consulta a versão atual do WhatsApp Web. Se ela não existir/falhar, cai na função antiga.
+let lastWaVersion = null; // { version, source, at } — aparece em /status
+let waVersionCache = null; // { version, source, until }
+
+async function resolveWaVersion() {
+  const nowMs = Date.now();
+  if (waVersionCache && waVersionCache.until > nowMs) return waVersionCache;
+
+  const withTimeout = (promise, ms) =>
+    Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]);
+  const valid = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => Number.isFinite(Number(n)));
+
+  let out = null;
+  let webError = null;
+  if (typeof BaileysNs.fetchLatestWaWebVersion === 'function') {
+    try {
+      const r = await withTimeout(BaileysNs.fetchLatestWaWebVersion({}), 10000);
+      if (r && valid(r.version) && r.isLatest !== false && !r.error) {
+        out = { version: r.version.map(Number), source: 'whatsapp_web', ttl: 20 * 60 * 1000 };
+      } else {
+        webError = r && r.error ? String(r.error.message || r.error).slice(0, 120) : 'resposta_sem_versao_atual';
+      }
+    } catch (e) {
+      webError = String(e && e.message ? e.message : e).slice(0, 120);
+    }
+  } else {
+    webError = 'funcao_indisponivel_nesta_versao_do_baileys';
+  }
+
+  let constError = null;
+  if (!out) {
+    try {
+      const r = await withTimeout(fetchLatestBaileysVersion(), 10000);
+      if (r && valid(r.version)) out = { version: r.version.map(Number), source: 'baileys_constante', ttl: 60 * 1000 };
+    } catch (e) {
+      constError = String(e && e.message ? e.message : e).slice(0, 120);
+    }
+  }
+  if (!out) out = { version: null, source: 'embutida_no_baileys', ttl: 60 * 1000 };
+
+  waVersionCache = { ...out, until: nowMs + out.ttl };
+  lastWaVersion = { version: out.version ? out.version.join('.') : null, source: out.source, at: new Date(nowMs).toISOString() };
+  logEvent({ status: 'wa_version_resolved', version: lastWaVersion.version, source: out.source, web_error: webError, const_error: constError });
+  return waVersionCache;
+}
+// ==== WA_VERSION_END
 
 function getPhoneVariants(rawPhone) {
   const clean = String(rawPhone || '').split('@')[0].split(':')[0].replace(/\D/g, '');
@@ -913,7 +966,7 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
     const { state, saveCreds } = await useMultiFileAuthState(authFolder);
     let version = null;
     try {
-      ({ version } = await fetchLatestBaileysVersion());
+      ({ version } = await resolveWaVersion());
     } catch (verErr) {
       // v10: sem rede para consultar a versão? usa a versão embutida do Baileys em vez de travar a unidade
       logEvent({ status: 'baileys_version_lookup_failed', unitId, error: verErr.message });
@@ -1416,6 +1469,7 @@ app.get('/status', (req, res) => {
   res.json({
     engine: 'native_multifile_v10_strict_unit_isolation',
     memory_rss_mb: `${memMb} MB`,
+    wa_version: lastWaVersion,
     lid_mappings_in_memory: lidToPhoneMap.size,
     last_cloud_backup: lastBackupResult,
     last_auto_fup_cron: lastAutoFupTriggerResult,
