@@ -76,7 +76,10 @@ const netStats = { backupBytes: 0, backupCount: 0, backupSkippedUnchanged: 0, we
 const pendingSendCount = {};
 const sendResults = new Map();
 
-const logger = pino({ level: 'silent' });
+// Nível de log do Baileys: antes 'silent' (ficávamos cegos). 'error' mostra só falhas reais (ex.: falha ao decifrar mensagem)
+// e NÃO imprime o conteúdo das chaves/sessões Signal (isso só aparece em 'info'/'debug'). Pode ser ajustado por env LOG_LEVEL.
+const LOG_LEVEL = ['silent', 'fatal', 'error', 'warn'].includes(String(process.env.LOG_LEVEL || '').trim()) ? String(process.env.LOG_LEVEL).trim() : 'error';
+const logger = pino({ level: LOG_LEVEL });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const randomBetween = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
@@ -173,6 +176,83 @@ function logEvent(info) {
   if (recentEvents.length > 100) recentEvents.pop();
 }
 
+
+// ==== SESSION_HEALTH_START
+// Saúde de recebimento por unidade: contadores simples em memória (sem leitura/escrita no banco) + vigia de silêncio.
+// "Surda" = conectada e enviando, mas sem receber mensagens (Baileys #2491). O vigia só reinicia o socket (mesmo que um deploy faz);
+// quando a causa é chave desincronizada, só refazer o pareamento (QR) resolve — por isso o estado também aparece em /status.
+const SILENCE_RESTART_MIN = Math.max(30, Number(process.env.SILENCE_RESTART_MIN) || 90);     // minutos sem receber nada (horário comercial)
+const SILENCE_COOLDOWN_MIN = Math.max(60, Number(process.env.SILENCE_COOLDOWN_MIN) || 180); // no máx. 1 reinício por unidade nesse intervalo
+const SILENCE_AUTO_RESTART = String(process.env.SILENCE_AUTO_RESTART || 'true').toLowerCase() !== 'false';
+const SILENCE_BUSINESS_HOURS = { from: 8, to: 21 }; // horário de Brasília
+
+function newHealth() {
+  return {
+    connectedAt: null,
+    upsertBatches: 0,
+    inboundMsgs: 0,       // mensagens de clientes (fromMe=false) vistas em messages.upsert
+    outboundSeen: 0,      // mensagens enviadas por nós/celular vistas em messages.upsert
+    undecryptable: 0,     // chegou o envelope, mas sem conteúdo (falha ao decifrar)
+    skippedOld: 0,        // descartadas por serem mais antigas que 60 s (regra existente)
+    lastAnyAt: null,
+    lastInboundAt: null,
+    lastUndecryptableAt: null,
+    lastSkippedOldAgeS: null,
+    lastSilenceRestartAt: null,
+    silenceRestarts: 0
+  };
+}
+
+function isBusinessHoursBR(now = new Date()) {
+  try {
+    const h = Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hour12: false, timeZone: 'America/Sao_Paulo' }).format(now));
+    return h >= SILENCE_BUSINESS_HOURS.from && h < SILENCE_BUSINESS_HOURS.to;
+  } catch { return true; }
+}
+
+// Decide se a sessão parece surda. Função pura (testável): recebe o estado e o "agora".
+function evaluateSilence(health, status, nowMs, opts = {}) {
+  const thresholdMs = (opts.silenceMin ?? SILENCE_RESTART_MIN) * 60 * 1000;
+  const cooldownMs = (opts.cooldownMin ?? SILENCE_COOLDOWN_MIN) * 60 * 1000;
+  if (!health || status !== 'connected') return { suspect: false, restart: false, reason: 'nao_conectada' };
+  if (!health.connectedAt) return { suspect: false, restart: false, reason: 'sem_horario_de_conexao' };
+  const refMs = Math.max(health.connectedAt, health.lastAnyAt || 0);
+  const silentMs = nowMs - refMs;
+  const suspect = silentMs >= thresholdMs;
+  const business = opts.business ?? isBusinessHoursBR(new Date(nowMs));
+  const cooled = !health.lastSilenceRestartAt || nowMs - health.lastSilenceRestartAt >= cooldownMs;
+  return { suspect, restart: suspect && business && cooled, silentMin: Math.round(silentMs / 60000), reason: suspect ? (business ? (cooled ? 'silencio_prolongado' : 'em_cooldown') : 'fora_do_horario') : 'ok' };
+}
+
+function healthSummary(s) {
+  const h = s.health;
+  if (!h) return null;
+  const nowMs = Date.now();
+  const ev = evaluateSilence(h, s.status, nowMs);
+  const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+  return {
+    connected_since: iso(h.connectedAt),
+    upsert_batches: h.upsertBatches,
+    inbound_msgs: h.inboundMsgs,
+    outbound_seen: h.outboundSeen,
+    undecryptable: h.undecryptable,
+    skipped_old: h.skippedOld,
+    last_skipped_old_age_s: h.lastSkippedOldAgeS,
+    last_any_event_at: iso(h.lastAnyAt),
+    last_inbound_at: iso(h.lastInboundAt),
+    last_undecryptable_at: iso(h.lastUndecryptableAt),
+    silent_for_min: ev.silentMin ?? null,
+    suspect_deaf: ev.suspect,
+    silence_restarts: h.silenceRestarts,
+    last_silence_restart_at: iso(h.lastSilenceRestartAt)
+  };
+}
+
+let baileysInstalledVersion = null;
+try {
+  baileysInstalledVersion = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'node_modules/@whiskeysockets/baileys/package.json'), 'utf8')).version || null;
+} catch {}
+// ==== SESSION_HEALTH_END
 
 // ==== WA_VERSION_START
 // Versão do WhatsApp Web usada na conexão. Desde ~30/11/2026 o WhatsApp recusa versões antigas, e
@@ -953,8 +1033,14 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
     startedAt: Date.now(),
     reconnectAttempts: prevAttempts,
     reconnectTimer: null,
-    superseded: false
+    superseded: false,
+    health: newHealth()
   };
+  // contadores de reinício por silêncio sobrevivem ao reinício do socket (senão o cooldown nunca valeria)
+  if (existing?.health) {
+    sessions[unitId].health.lastSilenceRestartAt = existing.health.lastSilenceRestartAt;
+    sessions[unitId].health.silenceRestarts = existing.health.silenceRestarts;
+  }
 
   const session = sessions[unitId];
 
@@ -1102,6 +1188,7 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
           session.status = 'connected';
           session.qrCodeBase64 = null;
           session.reconnectAttempts = 0;
+          if (session.health) session.health.connectedAt = Date.now();
           const rawUserId = sock?.user?.id || '';
           session.phone = rawUserId ? rawUserId.split(':')[0].split('@')[0] : 'Ativo';
           logEvent({ status: 'connection_open', unitId, unitName, phone: session.phone });
@@ -1122,11 +1209,28 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
         }
       }
 
+      // saúde de recebimento: qualquer lote que chegue prova que o socket está ouvindo
+      try {
+        const h = session.health;
+        if (h && Array.isArray(m.messages)) {
+          const t = Date.now();
+          h.upsertBatches++;
+          h.lastAnyAt = t;
+          for (const msg of m.messages) {
+            if (msg?.key?.fromMe) { h.outboundSeen++; continue; }
+            h.inboundMsgs++;
+            h.lastInboundAt = t;
+            if (!msg?.message) { h.undecryptable++; h.lastUndecryptableAt = t; }
+          }
+        }
+      } catch {}
+
       if (m.type !== 'notify' && m.type !== 'append') return;
       for (const msg of m.messages) {
         const msgTimestamp = Number(msg.messageTimestamp || 0);
         const nowSec = Math.floor(Date.now() / 1000);
         if (msgTimestamp > 0 && (nowSec - msgTimestamp) > 60) {
+          if (session.health) { session.health.skippedOld++; session.health.lastSkippedOldAgeS = nowSec - msgTimestamp; }
           if (msg.key?.fromMe) {
             markContactAsHumanActive(msg.key?.senderPn, msg.key?.remoteJid);
           }
@@ -1463,13 +1567,16 @@ app.get('/status', (req, res) => {
         fileCount = fs.readdirSync(s.authFolder).length;
       }
     } catch {}
-    summary[id] = { name: s.name, status: s.status, phone: s.phone, auth_files_on_disk: fileCount, reconnect_attempts: s.reconnectAttempts || 0 };
+    summary[id] = { name: s.name, status: s.status, phone: s.phone, auth_files_on_disk: fileCount, reconnect_attempts: s.reconnectAttempts || 0, health: healthSummary(s) };
   }
   const memMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
   res.json({
     engine: 'native_multifile_v10_strict_unit_isolation',
     memory_rss_mb: `${memMb} MB`,
     wa_version: lastWaVersion,
+    baileys_version: baileysInstalledVersion,
+    log_level: LOG_LEVEL,
+    silence_watchdog: { auto_restart: SILENCE_AUTO_RESTART, silence_min: SILENCE_RESTART_MIN, cooldown_min: SILENCE_COOLDOWN_MIN, business_hours_br: SILENCE_BUSINESS_HOURS },
     lid_mappings_in_memory: lidToPhoneMap.size,
     last_cloud_backup: lastBackupResult,
     last_auto_fup_cron: lastAutoFupTriggerResult,
@@ -1839,6 +1946,22 @@ async function sessionWatchdog() {
     } else if (s.status === 'disconnected' && !s.reconnectTimer) {
       logEvent({ status: 'watchdog_reconnect', unitId, unitName: s.name });
       scheduleReconnect(unitId, s.name, s, null);
+    } else if (s.status === 'connected' && s.health) {
+      // v11: sessão conectada mas muda por muito tempo no horário comercial = possível "surda". Reinicia o socket (no máx. 1x por cooldown).
+      const ev = evaluateSilence(s.health, s.status, now);
+      if (ev.suspect && !s.health.suspectLogged) {
+        s.health.suspectLogged = true;
+        logEvent({ status: 'silent_session_suspect', unitId, unitName: s.name, silent_min: ev.silentMin, reason: ev.reason });
+      } else if (!ev.suspect) {
+        s.health.suspectLogged = false;
+      }
+      if (ev.restart && SILENCE_AUTO_RESTART && !(pendingSendCount[unitId] > 0)) {
+        s.health.lastSilenceRestartAt = now;
+        s.health.silenceRestarts++;
+        logEvent({ status: 'watchdog_silence_restart', unitId, unitName: s.name, silent_min: ev.silentMin });
+        s.status = 'disconnected'; // permite que startUnitWhatsApp substitua o socket atual
+        startUnitWhatsApp(unitId, s.name).catch(() => {});
+      }
     }
   }
 
