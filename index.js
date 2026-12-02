@@ -323,6 +323,177 @@ try {
 } catch {}
 // ==== SESSION_HEALTH_END
 
+// ==== DEAF_ALERT_START
+// Alerta de unidade surda (v14): avisa por WhatsApp quando uma unidade conectada fica muito tempo sem receber mensagem de cliente.
+// Só AVISA (quem reinicia o socket continua sendo o vigia acima). Não escreve no banco e não cria lead no CRM.
+// ALERT_WHATSAPP: número que recebe o aviso (padrão abaixo; "off" desliga). DEAF_ALERT_MIN: minutos sem receber (padrão 120).
+const DEAF_ALERT_RAW = process.env.ALERT_WHATSAPP === undefined ? '5564992188566' : String(process.env.ALERT_WHATSAPP).trim();
+const DEAF_ALERT_TO = (() => {
+  const d = DEAF_ALERT_RAW.replace(/\D/g, '');
+  if (d.length < 10) return null; // vazio, "off", "false"...
+  return d.startsWith('55') ? d : `55${d}`;
+})();
+const DEAF_ALERT_MIN = Math.max(30, Number(process.env.DEAF_ALERT_MIN) || 120);
+const DEAF_ALERT_REPEAT_MIN = Math.max(60, Number(process.env.DEAF_ALERT_REPEAT_MIN) || 120); // lembrete se continuar surda
+const DEAF_ALERT_MAX = Math.max(1, Number(process.env.DEAF_ALERT_MAX) || 3);                    // no máx. avisos por episódio
+const DEAF_ALERT_HOURS = { from: 8, to: 20 };                                                    // horário de Brasília
+const DEAF_ALERT_SUNDAY = String(process.env.DEAF_ALERT_SUNDAY || 'false').toLowerCase() === 'true';
+const deafAlertState = {};   // por unidade: { open, openedAt, lastAlertAt, count }
+const deafAlertRetryAt = {}; // por unidade: não tentar de novo antes disso se o envio falhar
+const deafAlertLast = { at: null, unit: null, kind: null, ok: null, sender: null, error: null };
+
+function brClockParts(now) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Sao_Paulo', hourCycle: 'h23', weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(now);
+    const g = (t) => parts.find((p) => p.type === t)?.value;
+    return { h: Number(g('hour')), m: Number(g('minute')), s: Number(g('second')), wd: g('weekday') };
+  } catch { return null; }
+}
+
+function hhmmBR(ms) {
+  try { return new Intl.DateTimeFormat('pt-BR', { timeZone: 'America/Sao_Paulo', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms)); } catch { return ''; }
+}
+
+function fmtMinutes(min) {
+  const m = Math.max(0, Math.round(min));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+
+// Decide se deve avisar. Função pura (testável). Devolve { action: 'alert'|'recovered'|null, state, silentMin, reason }.
+// O silêncio só conta DENTRO do horário de aviso (senão toda manhã, às 8h, as unidades pareceriam surdas por causa da noite).
+function evaluateDeafAlert(state, health, status, nowMs, cfg = {}) {
+  const c = { min: DEAF_ALERT_MIN, repeatMin: DEAF_ALERT_REPEAT_MIN, max: DEAF_ALERT_MAX, hours: DEAF_ALERT_HOURS, sunday: DEAF_ALERT_SUNDAY, ...cfg };
+  const st = state || { open: false, openedAt: null, lastAlertAt: null, count: 0 };
+  if (!health || status !== 'connected' || !health.connectedAt) return { action: null, state: st, silentMin: null, reason: 'nao_conectada' };
+  const clock = cfg.clock !== undefined ? cfg.clock : brClockParts(new Date(nowMs));
+  const inWindow = clock ? (clock.h >= c.hours.from && clock.h < c.hours.to && (c.sunday || clock.wd !== 'Sun')) : true;
+  const refMs = Math.max(health.connectedAt, health.lastDirectInboundAt || 0);
+  let silentMs = nowMs - refMs;
+  if (clock && inWindow) {
+    const sinceOpenMs = ((clock.h - c.hours.from) * 3600 + clock.m * 60 + clock.s) * 1000;
+    silentMs = Math.min(silentMs, sinceOpenMs);
+  }
+  const silentMin = Math.round(silentMs / 60000);
+  if (st.open && health.lastDirectInboundAt && health.lastDirectInboundAt > st.openedAt) {
+    if (!inWindow) return { action: null, state: st, silentMin, reason: 'aguardando_horario' };
+    return { action: 'recovered', state: { open: false, openedAt: null, lastAlertAt: null, count: 0 }, silentMin, reason: 'voltou' };
+  }
+  if (!inWindow) return { action: null, state: st, silentMin, reason: 'fora_do_horario' };
+  if (silentMin < c.min) return { action: null, state: st, silentMin, reason: 'ok' };
+  if (!st.open) return { action: 'alert', state: { open: true, openedAt: nowMs, lastAlertAt: nowMs, count: 1 }, silentMin, reason: 'silencio_prolongado' };
+  if (st.count < c.max && nowMs - st.lastAlertAt >= c.repeatMin * 60000) {
+    return { action: 'alert', state: { ...st, lastAlertAt: nowMs, count: st.count + 1 }, silentMin, reason: 'lembrete' };
+  }
+  return { action: null, state: st, silentMin, reason: st.count >= c.max ? 'limite_de_avisos' : 'aviso_recente' };
+}
+
+// Escolhe quem envia: outra unidade saudável > outra unidade com aviso aberto > a própria unidade surda. Nunca a que seria o destino.
+function pickAlertSender(sessionsMap, deafUnitId, toDigits, stateMap = {}) {
+  const dest = new Set(getPhoneVariants(toDigits));
+  let best = null;
+  for (const [id, s] of Object.entries(sessionsMap || {})) {
+    if (!s || s.status !== 'connected' || !s.sock) continue;
+    if (getPhoneVariants(s.phone || '').some((v) => dest.has(v))) continue;
+    const rank = id === deafUnitId ? 2 : (stateMap[id]?.open ? 1 : 0);
+    if (!best || rank < best.rank) best = { id, rank };
+  }
+  return best ? best.id : null;
+}
+
+function buildDeafAlertText(kind, unitName, info = {}) {
+  if (kind === 'recovered') {
+    return `✅ MULT — ${unitName}: voltou a receber mensagens de clientes (última às ${hhmmBR(info.lastInboundAt)}).`;
+  }
+  if (kind === 'test') {
+    return '🧪 MULT: teste do aviso de unidade surda. Se você recebeu esta mensagem, o aviso está funcionando.';
+  }
+  const lembrete = info.count > 1 ? ` (lembrete ${info.count}/${info.max})` : '';
+  return `⚠️ MULT — ${unitName}${lembrete}: sem receber mensagem de cliente há ${fmtMinutes(info.silentMin)} (agora são ${hhmmBR(info.now)}).\n\n` +
+    `Pode ser só falta de movimento. Mas se a equipe está vendo mensagens chegar no celular e elas não aparecem no CRM, a unidade ficou "surda".\n\n` +
+    (info.autoRestart ? 'O sistema tenta reiniciar a conexão sozinho (no máximo 1 vez a cada 3 horas). ' : '') +
+    'Se continuar assim, abra a página da unidade, desconecte o WhatsApp no celular e leia o QR de novo.';
+}
+
+async function sendDeafAlertWhatsApp(senderUnitId, text) {
+  const s = sessions[senderUnitId];
+  if (!s || s.status !== 'connected' || !s.sock) throw new Error('remetente_indisponivel');
+  const sock = s.sock;
+  let jid = `${DEAF_ALERT_TO}@s.whatsapp.net`;
+  for (const num of getPhoneVariants(DEAF_ALERT_TO)) {
+    try {
+      const r = await Promise.race([sock.onWhatsApp(num), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000))]);
+      const first = Array.isArray(r) ? r[0] : null;
+      if (first && first.exists && first.jid) { jid = first.jid; break; }
+    } catch {}
+  }
+  // evita que o "eco" da mensagem enviada seja tratado como conversa de cliente (o gateway ignora textos que ele mesmo enviou)
+  const key = String(text).trim().slice(0, 50);
+  addBoundedSet(recentAiTexts, key, 500);
+  setTimeout(() => recentAiTexts.delete(key), 120000);
+  const sent = await sock.sendMessage(jid, { text });
+  if (sent?.key?.id) addBoundedSet(processedMsgIds, sent.key.id, 1000);
+  return { jid, msgId: sent?.key?.id || null };
+}
+
+async function deliverDeafAlert(kind, unitId, unitName, text) {
+  const senderId = pickAlertSender(sessions, unitId, DEAF_ALERT_TO, deafAlertState);
+  deafAlertLast.at = new Date().toISOString(); deafAlertLast.unit = unitName; deafAlertLast.kind = kind; deafAlertLast.sender = senderId ? (sessions[senderId]?.name || senderId) : null;
+  if (!senderId) {
+    deafAlertLast.ok = false; deafAlertLast.error = 'sem_remetente_conectado';
+    logEvent({ status: 'deaf_alert_no_sender', unitId, unitName, kind });
+    return false;
+  }
+  let ok = false;
+  await enqueueUnitSend(senderId, async () => {
+    try {
+      await sendDeafAlertWhatsApp(senderId, text);
+      ok = true;
+    } catch (err) {
+      deafAlertLast.error = String(err?.message || err).slice(0, 160);
+    }
+  });
+  deafAlertLast.ok = ok;
+  if (ok) deafAlertLast.error = null;
+  logEvent({ status: ok ? 'deaf_alert_sent' : 'deaf_alert_failed', unitId, unitName, kind, sender: sessions[senderId]?.name || senderId, error: ok ? undefined : deafAlertLast.error });
+  return ok;
+}
+
+// Chamado pelo vigia (a cada ~2 min) para cada unidade conectada. Não bloqueia o vigia.
+async function deafAlertTick(unitId, s, nowMs) {
+  if (!DEAF_ALERT_TO || !s || !s.health) return;
+  if (deafAlertRetryAt[unitId] && nowMs < deafAlertRetryAt[unitId]) return;
+  const prev = deafAlertState[unitId];
+  const r = evaluateDeafAlert(prev, s.health, s.status, nowMs);
+  if (!r.action) return;
+  deafAlertState[unitId] = r.state; // marca antes de enviar: nunca avisa duas vezes pelo mesmo motivo
+  const text = r.action === 'recovered'
+    ? buildDeafAlertText('recovered', s.name, { lastInboundAt: s.health.lastDirectInboundAt })
+    : buildDeafAlertText('alert', s.name, { silentMin: r.silentMin, now: nowMs, count: r.state.count, max: DEAF_ALERT_MAX, autoRestart: SILENCE_AUTO_RESTART });
+  const ok = await deliverDeafAlert(r.action, unitId, s.name, text);
+  if (!ok) {
+    deafAlertState[unitId] = prev; // não conseguiu avisar: tenta de novo mais tarde
+    deafAlertRetryAt[unitId] = nowMs + 10 * 60 * 1000;
+  }
+}
+
+function deafAlertStatus() {
+  return {
+    enabled: Boolean(DEAF_ALERT_TO),
+    to: DEAF_ALERT_TO ? `***${DEAF_ALERT_TO.slice(-4)}` : null,
+    min: DEAF_ALERT_MIN,
+    repeat_min: DEAF_ALERT_REPEAT_MIN,
+    max_per_episode: DEAF_ALERT_MAX,
+    hours_br: DEAF_ALERT_HOURS,
+    sunday: DEAF_ALERT_SUNDAY,
+    last: deafAlertLast,
+    units: deafAlertState
+  };
+}
+// ==== DEAF_ALERT_END
+
+
 // ==== WA_VERSION_START
 // Versão do WhatsApp Web usada na conexão. Desde ~30/11/2026 o WhatsApp recusa versões antigas, e
 // fetchLatestBaileysVersion() só lê uma constante do repositório do Baileys (pode devolver uma versão já recusada).
@@ -1698,6 +1869,18 @@ app.get('/health', (req, res) => {
   res.json({ ok: true, uptime_s: Math.round(process.uptime()), shutting_down: shuttingDown });
 });
 
+// v14: teste manual do aviso de unidade surda (só com ADMIN_KEY definida; no máx. 1 teste a cada 2 min)
+let lastDeafAlertTestAt = 0;
+app.get('/deaf-alert-test', async (req, res) => {
+  if (!ADMIN_KEY) return res.status(403).json({ error: 'Defina ADMIN_KEY para usar este teste.' });
+  if (!adminGate(req, res)) return;
+  if (!DEAF_ALERT_TO) return res.json({ ok: false, error: 'Aviso desligado (ALERT_WHATSAPP vazio ou off).' });
+  if (Date.now() - lastDeafAlertTestAt < 120000) return res.status(429).json({ ok: false, error: 'Aguarde 2 minutos entre testes.' });
+  lastDeafAlertTestAt = Date.now();
+  const ok = await deliverDeafAlert('test', null, 'teste', buildDeafAlertText('test', 'teste'));
+  res.json({ ok, to: `***${DEAF_ALERT_TO.slice(-4)}`, last: deafAlertLast });
+});
+
 app.get('/status', (req, res) => {
   // v10: com ADMIN_KEY definida, quem não tem a chave vê só o resumo sem telefones nem eventos
   if (!isAdminAuthorized(req, res)) {
@@ -1724,6 +1907,7 @@ app.get('/status', (req, res) => {
     log_level: LOG_LEVEL,
     late_messages: { process: LATE_MSG_PROCESS, max_age_min: Math.round(LATE_MSG_MAX_AGE_S / 60), max_per_batch: LATE_MSG_MAX_PER_BATCH },
     ignore_status_broadcast: IGNORE_STATUS_BROADCAST,
+    deaf_alert: deafAlertStatus(),
     silence_watchdog: { auto_restart: SILENCE_AUTO_RESTART, silence_min: SILENCE_RESTART_MIN, cooldown_min: SILENCE_COOLDOWN_MIN, business_hours_br: SILENCE_BUSINESS_HOURS },
     lid_mappings_in_memory: lidToPhoneMap.size,
     last_cloud_backup: lastBackupResult,
@@ -2104,6 +2288,8 @@ async function sessionWatchdog() {
       } else if (!ev.suspect) {
         s.health.suspectLogged = false;
       }
+      // v14: aviso por WhatsApp quando a unidade fica surda (só avisa; não bloqueia o vigia)
+      deafAlertTick(unitId, s, now).catch(() => {});
       if (ev.restart && SILENCE_AUTO_RESTART && !(pendingSendCount[unitId] > 0)) {
         s.health.lastSilenceRestartAt = now;
         s.health.silenceRestarts++;
