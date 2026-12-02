@@ -1085,6 +1085,10 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
   if (existing?.health) {
     sessions[unitId].health.lastSilenceRestartAt = existing.health.lastSilenceRestartAt;
     sessions[unitId].health.silenceRestarts = existing.health.silenceRestarts;
+    // acumulados que precisam sobreviver às reconexões (senão somem a cada queda de ~50 min e não dá para investigar)
+    for (const k of ['lateProcessed', 'lastLateAgeS', 'lastLateAt', 'statusBroadcastSeen', 'lastStatusBroadcastAt', 'lastClose']) {
+      sessions[unitId].health[k] = existing.health[k];
+    }
   }
 
   const session = sessions[unitId];
