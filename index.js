@@ -78,6 +78,9 @@ const sendResults = new Map();
 
 // Nível de log do Baileys: antes 'silent' (ficávamos cegos). 'error' mostra só falhas reais (ex.: falha ao decifrar mensagem)
 // e NÃO imprime o conteúdo das chaves/sessões Signal (isso só aparece em 'info'/'debug'). Pode ser ajustado por env LOG_LEVEL.
+// Teste opt-in (padrão DESLIGADO): pede ao Baileys para ignorar os stories (status@broadcast) dos contatos. Hipótese: o WhatsApp derruba a
+// sessão a cada ~50 min por causa de um ack de status/mídia. Para testar: IGNORE_STATUS_BROADCAST=true no Render e acompanhar /status.
+const IGNORE_STATUS_BROADCAST = String(process.env.IGNORE_STATUS_BROADCAST || 'false').toLowerCase() === 'true';
 const LOG_LEVEL = ['silent', 'fatal', 'error', 'warn'].includes(String(process.env.LOG_LEVEL || '').trim()) ? String(process.env.LOG_LEVEL).trim() : 'error';
 const logger = pino({ level: LOG_LEVEL });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -177,6 +180,36 @@ function logEvent(info) {
 }
 
 
+// ==== LATE_MSG_START
+// Mensagens de CLIENTE que o WhatsApp entrega atrasadas (backlog ao reconectar). Antes: qualquer mensagem com mais de 60 s era
+// descartada em silêncio, então o lead nunca era criado e a boas-vindas nunca saía. Agora, mensagens de cliente (fromMe=false) do tipo
+// 'notify' ou 'append' (o Baileys entrega o backlog offline como 'append') com até LATE_MSG_MAX_AGE_MIN minutos (padrão 24 h) são processadas. A duplicidade é evitada por processedMsgIds
+// (id da mensagem). Mensagens enviadas por nós/celular continuam com a regra antiga (só marcam "atendimento humano").
+// Desliga tudo com LATE_MSG_PROCESS=false.
+const LATE_MSG_PROCESS = String(process.env.LATE_MSG_PROCESS || 'true').toLowerCase() !== 'false';
+const LATE_MSG_MAX_AGE_S = Math.max(120, Number(process.env.LATE_MSG_MAX_AGE_MIN) || 1440) * 60;
+const LATE_MSG_MAX_PER_BATCH = Math.max(1, Number(process.env.LATE_MSG_MAX_PER_BATCH) || 30);
+const FRESH_MSG_MAX_AGE_S = 60; // regra original: mensagem "fresca"
+
+// Função pura (testável). Devolve 'fresh' (processa como sempre), 'late' (processa atrasada) ou 'skip' (descarta como antes).
+function classifyIncomingAge({ batchType, fromMe, ageS, lateInBatch = 0 }, cfg = {}) {
+  const fresh = cfg.freshMaxAgeS ?? FRESH_MSG_MAX_AGE_S;
+  const enabled = cfg.enabled ?? LATE_MSG_PROCESS;
+  const maxAge = cfg.maxAgeS ?? LATE_MSG_MAX_AGE_S;
+  const maxBatch = cfg.maxPerBatch ?? LATE_MSG_MAX_PER_BATCH;
+  if (!Number.isFinite(ageS) || ageS <= fresh) return 'fresh';
+  if (!enabled || fromMe || (batchType !== 'notify' && batchType !== 'append')) return 'skip';
+  if (ageS > maxAge) return 'skip';
+  if (lateInBatch >= maxBatch) return 'skip';
+  return 'late';
+}
+
+function maskJid(jid) {
+  const digits = String(jid || '').split('@')[0].replace(/\D/g, '');
+  return digits ? `***${digits.slice(-4)}` : 'vazio';
+}
+// ==== LATE_MSG_END
+
 // ==== SESSION_HEALTH_START
 // Saúde de recebimento por unidade: contadores simples em memória (sem leitura/escrita no banco) + vigia de silêncio.
 // "Surda" = conectada e enviando, mas sem receber mensagens (Baileys #2491). O vigia só reinicia o socket (mesmo que um deploy faz);
@@ -198,6 +231,12 @@ function newHealth() {
     lastInboundAt: null,
     lastUndecryptableAt: null,
     lastSkippedOldAgeS: null,
+    lateProcessed: 0,         // mensagens de cliente atrasadas que agora são processadas
+    lastLateAgeS: null,
+    lastLateAt: null,
+    statusBroadcastSeen: 0,   // status@broadcast (stories dos contatos) recebidos: investigação das quedas a cada 50 min
+    lastStatusBroadcastAt: null,
+    lastClose: null,          // { at, status_code, reason, ack_class, ack_type, uptime_min }
     lastSilenceRestartAt: null,
     silenceRestarts: 0
   };
@@ -238,6 +277,12 @@ function healthSummary(s) {
     undecryptable: h.undecryptable,
     skipped_old: h.skippedOld,
     last_skipped_old_age_s: h.lastSkippedOldAgeS,
+    late_processed: h.lateProcessed,
+    last_late_age_s: h.lastLateAgeS,
+    last_late_at: iso(h.lastLateAt),
+    status_broadcast_seen: h.statusBroadcastSeen,
+    last_status_broadcast_at: iso(h.lastStatusBroadcastAt),
+    last_close: h.lastClose,
     last_any_event_at: iso(h.lastAnyAt),
     last_inbound_at: iso(h.lastInboundAt),
     last_undecryptable_at: iso(h.lastUndecryptableAt),
@@ -1040,6 +1085,10 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
   if (existing?.health) {
     sessions[unitId].health.lastSilenceRestartAt = existing.health.lastSilenceRestartAt;
     sessions[unitId].health.silenceRestarts = existing.health.silenceRestarts;
+    // acumulados que precisam sobreviver às reconexões (senão somem a cada queda de ~50 min e não dá para investigar)
+    for (const k of ['lateProcessed', 'lastLateAgeS', 'lastLateAt', 'statusBroadcastSeen', 'lastStatusBroadcastAt', 'lastClose']) {
+      sessions[unitId].health[k] = existing.health[k];
+    }
   }
 
   const session = sessions[unitId];
@@ -1075,6 +1124,7 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
         return sType === 0 || sType === 1 || sType === 2 || sType === 3;
       },
       fireInitQueries: true,
+      ...(IGNORE_STATUS_BROADCAST ? { shouldIgnoreJid: (jid) => jid === 'status@broadcast' } : {}),
       generateHighQualityLinkPreview: false,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
@@ -1172,7 +1222,24 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
           session.status = 'disconnected';
           session.qrCodeBase64 = null;
           session.phone = null;
-          logEvent({ status: 'connection_closed', unitId, unitName, statusCode: statusCode ?? null, loggedOut });
+          // v11: motivo detalhado da queda (investigar o "stream errored out" que derruba as sessões a cada ~50 min)
+          let closeInfo = null;
+          try {
+            const err = lastDisconnect?.error;
+            const node = err?.data;
+            const child = Array.isArray(node?.content) ? node.content[0] : null;
+            closeInfo = {
+              at: new Date().toISOString(),
+              status_code: statusCode ?? null,
+              reason: String(err?.message || '').slice(0, 120) || null,
+              node_tag: node?.tag || null,
+              ack_class: child?.attrs?.class || null,
+              ack_type: child?.attrs?.type || null,
+              uptime_min: session.health?.connectedAt ? Math.round((Date.now() - session.health.connectedAt) / 60000) : null
+            };
+            if (session.health) session.health.lastClose = closeInfo;
+          } catch {}
+          logEvent({ status: 'connection_closed', unitId, unitName, statusCode: statusCode ?? null, loggedOut, close: closeInfo });
 
           if (loggedOut) {
             await updateUnitInSupabase(unitId, 'disconnected', null);
@@ -1217,6 +1284,7 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
           h.upsertBatches++;
           h.lastAnyAt = t;
           for (const msg of m.messages) {
+            if (msg?.key?.remoteJid === 'status@broadcast') { h.statusBroadcastSeen++; h.lastStatusBroadcastAt = t; }
             if (msg?.key?.fromMe) { h.outboundSeen++; continue; }
             h.inboundMsgs++;
             h.lastInboundAt = t;
@@ -1226,15 +1294,28 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
       } catch {}
 
       if (m.type !== 'notify' && m.type !== 'append') return;
+      let lateInBatch = 0;
       for (const msg of m.messages) {
         const msgTimestamp = Number(msg.messageTimestamp || 0);
         const nowSec = Math.floor(Date.now() / 1000);
-        if (msgTimestamp > 0 && (nowSec - msgTimestamp) > 60) {
-          if (session.health) { session.health.skippedOld++; session.health.lastSkippedOldAgeS = nowSec - msgTimestamp; }
+        const ageS = msgTimestamp > 0 ? nowSec - msgTimestamp : 0;
+        const jidStr = String(msg.key?.remoteJid || '');
+        const nonContact = jidStr.includes('@g.us') || jidStr === 'status@broadcast' || jidStr.includes('@newsletter');
+        let verdict = classifyIncomingAge({ batchType: m.type, fromMe: Boolean(msg.key?.fromMe), ageS, lateInBatch });
+        if (verdict === 'late' && nonContact) verdict = 'skip'; // grupos, status e canais: nunca processar atrasados
+        if (verdict === 'skip') {
+          if (session.health) { session.health.skippedOld++; session.health.lastSkippedOldAgeS = ageS; }
           if (msg.key?.fromMe) {
             markContactAsHumanActive(msg.key?.senderPn, msg.key?.remoteJid);
+          } else if (!nonContact) {
+            logEvent({ status: 'late_message_skipped', unitId, age_s: ageS, jid: maskJid(msg.key?.remoteJid), batch_type: m.type });
           }
           continue;
+        }
+        if (verdict === 'late') {
+          lateInBatch++;
+          if (session.health) { session.health.lateProcessed++; session.health.lastLateAgeS = ageS; session.health.lastLateAt = Date.now(); }
+          logEvent({ status: 'late_message_processing', unitId, age_s: ageS, jid: maskJid(msg.key?.remoteJid), batch_type: m.type });
         }
         try {
           await processIncomingMessage(unitId, unitName, msg, sock);
@@ -1576,6 +1657,8 @@ app.get('/status', (req, res) => {
     wa_version: lastWaVersion,
     baileys_version: baileysInstalledVersion,
     log_level: LOG_LEVEL,
+    late_messages: { process: LATE_MSG_PROCESS, max_age_min: Math.round(LATE_MSG_MAX_AGE_S / 60), max_per_batch: LATE_MSG_MAX_PER_BATCH },
+    ignore_status_broadcast: IGNORE_STATUS_BROADCAST,
     silence_watchdog: { auto_restart: SILENCE_AUTO_RESTART, silence_min: SILENCE_RESTART_MIN, cooldown_min: SILENCE_COOLDOWN_MIN, business_hours_br: SILENCE_BUSINESS_HOURS },
     lid_mappings_in_memory: lidToPhoneMap.size,
     last_cloud_backup: lastBackupResult,
