@@ -326,9 +326,29 @@ try {
 // ==== WA_VERSION_START
 // Versão do WhatsApp Web usada na conexão. Desde ~30/11/2026 o WhatsApp recusa versões antigas, e
 // fetchLatestBaileysVersion() só lê uma constante do repositório do Baileys (pode devolver uma versão já recusada).
-// fetchLatestWaWebVersion() consulta a versão atual do WhatsApp Web. Se ela não existir/falhar, cai na função antiga.
-let lastWaVersion = null; // { version, source, at } — aparece em /status
-let waVersionCache = null; // { version, source, until }
+// fetchLatestWaWebVersion() consulta a versão atual do WhatsApp Web.
+// v13 (blindagem): se a consulta falhar (ex.: 429 "Too Many Requests"), NUNCA cai numa versão velha:
+//   1) usa a última versão boa obtida do WhatsApp Web (guardada em memória);
+//   2) senão, usa o PISO fixo (versão confirmada como aceita) ou a constante do Baileys, a que for MAIS NOVA;
+// e, ao tomar 429, para de consultar por 30 min (antes: tentava de novo a cada 60 s e agravava o bloqueio).
+const WA_VERSION_PISO = [2, 3000, 1056918234]; // versão aceita e recebendo mensagens em 02/12/2026; atualizar de vez em quando
+let lastWaVersion = null;   // { version, source, at, web_backoff_ate, ultima_web_boa } — aparece em /status
+let waVersionCache = null;  // { version, source, until }
+let ultimaWebBoa = null;    // última versão vinda do WhatsApp Web
+let waWeb429Ate = 0;        // enquanto Date.now() < isto, nem tenta a web (pausa anti rate-limit)
+let lastWaVersionLogKey = '';
+
+// Devolve a maior das duas versões ([a,b,c]); ignora a que for nula.
+function waVersionMaisNova(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  for (let i = 0; i < 3; i++) {
+    const x = Number(a[i] || 0);
+    const y = Number(b[i] || 0);
+    if (x !== y) return x > y ? a : b;
+  }
+  return a;
+}
 
 async function resolveWaVersion() {
   const nowMs = Date.now();
@@ -340,35 +360,58 @@ async function resolveWaVersion() {
 
   let out = null;
   let webError = null;
-  if (typeof BaileysNs.fetchLatestWaWebVersion === 'function') {
+  if (typeof BaileysNs.fetchLatestWaWebVersion !== 'function') {
+    webError = 'funcao_indisponivel_nesta_versao_do_baileys';
+  } else if (nowMs < waWeb429Ate) {
+    webError = 'em_pausa_por_limite_de_consultas';
+  } else {
     try {
       const r = await withTimeout(BaileysNs.fetchLatestWaWebVersion({}), 10000);
       if (r && valid(r.version) && r.isLatest !== false && !r.error) {
-        out = { version: r.version.map(Number), source: 'whatsapp_web', ttl: 20 * 60 * 1000 };
+        ultimaWebBoa = r.version.map(Number);
+        out = { version: ultimaWebBoa, source: 'whatsapp_web', ttl: 30 * 60 * 1000 };
       } else {
-        webError = r && r.error ? String(r.error.message || r.error).slice(0, 120) : 'resposta_sem_versao_atual';
+        webError = r && r.error ? String(r.error.message || r.error).slice(0, 160) : 'resposta_sem_versao_atual';
       }
     } catch (e) {
-      webError = String(e && e.message ? e.message : e).slice(0, 120);
+      webError = String(e && e.message ? e.message : e).slice(0, 160);
     }
-  } else {
-    webError = 'funcao_indisponivel_nesta_versao_do_baileys';
+    if (!out && webError && /429|too many requests/i.test(webError)) waWeb429Ate = nowMs + 30 * 60 * 1000;
   }
 
   let constError = null;
+  if (!out && ultimaWebBoa) {
+    out = { version: ultimaWebBoa, source: 'ultima_web_boa', ttl: 15 * 60 * 1000 };
+  }
   if (!out) {
+    let base = [...WA_VERSION_PISO];
+    let src = 'piso_fixo';
     try {
       const r = await withTimeout(fetchLatestBaileysVersion(), 10000);
-      if (r && valid(r.version)) out = { version: r.version.map(Number), source: 'baileys_constante', ttl: 60 * 1000 };
+      if (r && valid(r.version)) {
+        const c = r.version.map(Number);
+        if (waVersionMaisNova(c, base) === c) { base = c; src = 'baileys_constante'; }
+      }
     } catch (e) {
-      constError = String(e && e.message ? e.message : e).slice(0, 120);
+      constError = String(e && e.message ? e.message : e).slice(0, 160);
     }
+    out = { version: base, source: src, ttl: 15 * 60 * 1000 };
   }
-  if (!out) out = { version: null, source: 'embutida_no_baileys', ttl: 60 * 1000 };
 
   waVersionCache = { ...out, until: nowMs + out.ttl };
-  lastWaVersion = { version: out.version ? out.version.join('.') : null, source: out.source, at: new Date(nowMs).toISOString() };
-  logEvent({ status: 'wa_version_resolved', version: lastWaVersion.version, source: out.source, web_error: webError, const_error: constError });
+  lastWaVersion = {
+    version: out.version ? out.version.join('.') : null,
+    source: out.source,
+    at: new Date(nowMs).toISOString(),
+    web_backoff_ate: waWeb429Ate > nowMs ? new Date(waWeb429Ate).toISOString() : null,
+    ultima_web_boa: ultimaWebBoa ? ultimaWebBoa.join('.') : null
+  };
+  // só registra evento quando algo mudou (versão, origem ou erro): evita encher a lista a cada consulta
+  const logKey = `${lastWaVersion.version}|${out.source}|${webError || ''}|${constError || ''}`;
+  if (logKey !== lastWaVersionLogKey) {
+    lastWaVersionLogKey = logKey;
+    logEvent({ status: 'wa_version_resolved', version: lastWaVersion.version, source: out.source, web_error: webError, const_error: constError });
+  }
   return waVersionCache;
 }
 // ==== WA_VERSION_END
