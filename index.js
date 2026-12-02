@@ -72,7 +72,7 @@ const backupInFlight = {};
 const lastBackupHash = {};
 const lastBackupOkAt = {};
 const BACKUP_MAX_SESSIONS = Math.max(60, Number(process.env.BACKUP_MAX_SESSIONS) || 400);  // v14: era 60
-const BACKUP_MAX_PREKEYS = Math.max(50, Number(process.env.BACKUP_MAX_PREKEYS) || 300);    // v14: antes não guardava nenhuma
+const BACKUP_MAX_PREKEYS = Math.max(50, Number(process.env.BACKUP_MAX_PREKEYS) || 1500);   // v14.1: o Baileys gera ~812 de uma vez; 300 deixava mais da metade de fora
 const lastBackupComposition = {};
 const lastRestoreComposition = {};
 const BACKUP_FORCE_REFRESH_MS = 6 * 60 * 60 * 1000; // mesmo sem mudança, reenvia a cada 6 h (garante que a nuvem tem uma cópia)
@@ -901,6 +901,7 @@ async function executeLeanBackupToSupabase(unitId, authFolder, opts = {}) {
       lastBackupComposition[unitId] = {
         sessions: snapNames.filter((k) => k.startsWith('session-')).length,
         pre_keys: snapNames.filter((k) => k.startsWith('pre-key-')).length,
+        local_pre_keys: allFiles.filter((f) => f.startsWith('pre-key-')).length, // se for maior que pre_keys, a cópia está truncada
         app_state_keys: snapNames.filter((k) => k.startsWith('app-state-sync-key-')).length,
         lid_mappings: snapNames.filter((k) => k.startsWith('lid-mapping-')).length,
         kb: Math.round(backupBody.length / 1024),
