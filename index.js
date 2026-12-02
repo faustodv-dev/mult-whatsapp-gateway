@@ -80,7 +80,27 @@ const sendResults = new Map();
 // e NÃO imprime o conteúdo das chaves/sessões Signal (isso só aparece em 'info'/'debug'). Pode ser ajustado por env LOG_LEVEL.
 // Teste opt-in (padrão DESLIGADO): pede ao Baileys para ignorar os stories (status@broadcast) dos contatos. Hipótese: o WhatsApp derruba a
 // sessão a cada ~50 min por causa de um ack de status/mídia. Para testar: IGNORE_STATUS_BROADCAST=true no Render e acompanhar /status.
-const IGNORE_STATUS_BROADCAST = String(process.env.IGNORE_STATUS_BROADCAST || 'false').toLowerCase() === 'true';
+// v12: padrão agora é ignorar stories (status@broadcast). Para voltar ao antigo: IGNORE_STATUS_BROADCAST=false no Render.
+const IGNORE_STATUS_BROADCAST = String(process.env.IGNORE_STATUS_BROADCAST || 'true').toLowerCase() === 'true';
+// v12: o celular reenviava sem parar o mesmo aviso de histórico com um arquivo já expirado (download 403).
+// Cada reenvio fazia o Baileys tentar de novo e a memória do plano free (512 MB) estourava. Depois de
+// HISTORY_NOTIF_MAX_TRIES tentativas do mesmo arquivo, o gateway recusa o histórico e o loop para.
+const HISTORY_NOTIF_MAX_TRIES = Math.max(1, Number(process.env.HISTORY_NOTIF_MAX_TRIES) || 2);
+const historyNotifSeen = new Map(); // chave: caminho do arquivo de histórico -> quantas vezes chegou
+function allowHistorySync(unitId, msg) {
+  const sType = msg?.syncType;
+  // 2 = FULL (histórico completo), 6 = ON_DEMAND: pesados e desnecessários para o CRM
+  if (sType === 2 || sType === 6) return false;
+  const key = `${unitId}:${msg?.directPath || msg?.fileSha256?.toString?.('base64') || 'sem_chave'}`;
+  const n = (historyNotifSeen.get(key) || 0) + 1;
+  historyNotifSeen.set(key, n);
+  if (historyNotifSeen.size > 500) historyNotifSeen.delete(historyNotifSeen.keys().next().value);
+  if (n > HISTORY_NOTIF_MAX_TRIES) {
+    if (n === HISTORY_NOTIF_MAX_TRIES + 1) console.warn(`[HISTORY_SYNC] unidade ${unitId}: mesmo aviso de histórico repetido ${n}x, ignorando (syncType=${sType})`);
+    return false;
+  }
+  return true;
+}
 const LOG_LEVEL = ['silent', 'fatal', 'error', 'warn'].includes(String(process.env.LOG_LEVEL || '').trim()) ? String(process.env.LOG_LEVEL).trim() : 'error';
 const logger = pino({ level: LOG_LEVEL });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -214,7 +234,7 @@ function maskJid(jid) {
 // Saúde de recebimento por unidade: contadores simples em memória (sem leitura/escrita no banco) + vigia de silêncio.
 // "Surda" = conectada e enviando, mas sem receber mensagens (Baileys #2491). O vigia só reinicia o socket (mesmo que um deploy faz);
 // quando a causa é chave desincronizada, só refazer o pareamento (QR) resolve — por isso o estado também aparece em /status.
-const SILENCE_RESTART_MIN = Math.max(30, Number(process.env.SILENCE_RESTART_MIN) || 90);     // minutos sem receber nada (horário comercial)
+const SILENCE_RESTART_MIN = Math.max(30, Number(process.env.SILENCE_RESTART_MIN) || 120);     // minutos sem receber nada (horário comercial)
 const SILENCE_COOLDOWN_MIN = Math.max(60, Number(process.env.SILENCE_COOLDOWN_MIN) || 180); // no máx. 1 reinício por unidade nesse intervalo
 const SILENCE_AUTO_RESTART = String(process.env.SILENCE_AUTO_RESTART || 'true').toLowerCase() !== 'false';
 const SILENCE_BUSINESS_HOURS = { from: 8, to: 21 }; // horário de Brasília
@@ -229,6 +249,7 @@ function newHealth() {
     skippedOld: 0,        // descartadas por serem mais antigas que 60 s (regra existente)
     lastAnyAt: null,
     lastInboundAt: null,
+    lastDirectInboundAt: null, // v12: última mensagem de cliente em conversa 1:1 (sem stories, grupos ou canais)
     lastUndecryptableAt: null,
     lastSkippedOldAgeS: null,
     lateProcessed: 0,         // mensagens de cliente atrasadas que agora são processadas
@@ -255,7 +276,9 @@ function evaluateSilence(health, status, nowMs, opts = {}) {
   const cooldownMs = (opts.cooldownMin ?? SILENCE_COOLDOWN_MIN) * 60 * 1000;
   if (!health || status !== 'connected') return { suspect: false, restart: false, reason: 'nao_conectada' };
   if (!health.connectedAt) return { suspect: false, restart: false, reason: 'sem_horario_de_conexao' };
-  const refMs = Math.max(health.connectedAt, health.lastAnyAt || 0);
+  // v12: stories e grupos continuavam chegando numa sessão que já não recebia conversas 1:1,
+  // então o relógio do watchdog nunca zerava. Agora só conta mensagem de cliente em conversa 1:1.
+  const refMs = Math.max(health.connectedAt, health.lastDirectInboundAt || 0);
   const silentMs = nowMs - refMs;
   const suspect = silentMs >= thresholdMs;
   const business = opts.business ?? isBusinessHoursBR(new Date(nowMs));
@@ -285,6 +308,7 @@ function healthSummary(s) {
     last_close: h.lastClose,
     last_any_event_at: iso(h.lastAnyAt),
     last_inbound_at: iso(h.lastInboundAt),
+    last_direct_inbound_at: iso(h.lastDirectInboundAt),
     last_undecryptable_at: iso(h.lastUndecryptableAt),
     silent_for_min: ev.silentMin ?? null,
     suspect_deaf: ev.suspect,
@@ -1117,12 +1141,8 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
       logger,
       browser: Browsers.ubuntu('Desktop'),
       markOnlineOnConnect: true,
-      syncFullHistory: true,
-      shouldSyncHistoryMessage: (msg) => {
-        const sType = msg?.syncType;
-        if (sType === undefined || sType === null) return true;
-        return sType === 0 || sType === 1 || sType === 2 || sType === 3;
-      },
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: (msg) => allowHistorySync(unitId, msg),
       fireInitQueries: true,
       ...(IGNORE_STATUS_BROADCAST ? { shouldIgnoreJid: (jid) => jid === 'status@broadcast' } : {}),
       generateHighQualityLinkPreview: false,
@@ -1288,6 +1308,8 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
             if (msg?.key?.fromMe) { h.outboundSeen++; continue; }
             h.inboundMsgs++;
             h.lastInboundAt = t;
+            const rj = String(msg?.key?.remoteJid || '');
+            if (rj.endsWith('@s.whatsapp.net') || rj.endsWith('@lid')) h.lastDirectInboundAt = t;
             if (!msg?.message) { h.undecryptable++; h.lastUndecryptableAt = t; }
           }
         }
@@ -2035,6 +2057,7 @@ async function sessionWatchdog() {
       if (ev.suspect && !s.health.suspectLogged) {
         s.health.suspectLogged = true;
         logEvent({ status: 'silent_session_suspect', unitId, unitName: s.name, silent_min: ev.silentMin, reason: ev.reason });
+        console.warn(`[WATCHDOG] ${s.name}: ${ev.silentMin} min sem mensagem de cliente em conversa 1:1 (${ev.reason})`);
       } else if (!ev.suspect) {
         s.health.suspectLogged = false;
       }
@@ -2042,6 +2065,7 @@ async function sessionWatchdog() {
         s.health.lastSilenceRestartAt = now;
         s.health.silenceRestarts++;
         logEvent({ status: 'watchdog_silence_restart', unitId, unitName: s.name, silent_min: ev.silentMin });
+        console.warn(`[WATCHDOG] ${s.name}: reiniciando socket por silêncio (${ev.silentMin} min)`);
         s.status = 'disconnected'; // permite que startUnitWhatsApp substitua o socket atual
         startUnitWhatsApp(unitId, s.name).catch(() => {});
       }
