@@ -941,6 +941,24 @@ function scheduleFolderBackupToSupabase(unitId, authFolder, forceImmediate = fal
   }, delayMs);
 }
 
+// v14.2: logo depois de conectar, o backup imediato pode ser PULADO (ex.: creds.json ainda sendo gravado logo após o pareamento:
+// "skipped_creds_not_ready") e o próximo só sairia ~45 min depois, deixando a nuvem sem cópia nesse intervalo. Aqui há duas tentativas extras
+// (45 s e 4 min). Sem 'force': se nada mudou desde a última cópia boa, não envia nada (reconexões rotineiras não gastam banda).
+const POST_OPEN_BACKUP_DELAYS_MS = [45 * 1000, 4 * 60 * 1000];
+const postOpenBackupTimers = {};
+function schedulePostOpenBackups(unitId, authFolder, delays = POST_OPEN_BACKUP_DELAYS_MS) {
+  if (!SUPABASE_KEY || !unitId) return;
+  for (const t of postOpenBackupTimers[unitId] || []) clearTimeout(t);
+  postOpenBackupTimers[unitId] = delays.map((ms) => {
+    const t = setTimeout(() => {
+      if (shuttingDown || sessions[unitId]?.status !== 'connected') return;
+      executeLeanBackupToSupabase(unitId, authFolder).catch(() => {});
+    }, ms);
+    if (typeof t.unref === 'function') t.unref();
+    return t;
+  });
+}
+
 async function restoreFolderFromSupabase(unitId, authFolder) {
   if (!SUPABASE_KEY || !unitId) return false;
   try {
@@ -1520,6 +1538,7 @@ async function startUnitWhatsApp(unitId, unitName = 'Unidade MULT') {
           logEvent({ status: 'connection_open', unitId, unitName, phone: session.phone });
           await updateUnitInSupabase(unitId, 'connected', session.phone);
           scheduleFolderBackupToSupabase(unitId, authFolder, true);
+          schedulePostOpenBackups(unitId, authFolder);
         }
       } catch (err) {
         logEvent({ status: 'connection_update_error', unitId, error: err.message });
