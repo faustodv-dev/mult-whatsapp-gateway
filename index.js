@@ -71,6 +71,10 @@ const backupInFlight = {};
 // v10.1: economia de banda do Render (plano free): só envia backup quando o conteúdo mudou
 const lastBackupHash = {};
 const lastBackupOkAt = {};
+const BACKUP_MAX_SESSIONS = Math.max(60, Number(process.env.BACKUP_MAX_SESSIONS) || 400);  // v14: era 60
+const BACKUP_MAX_PREKEYS = Math.max(50, Number(process.env.BACKUP_MAX_PREKEYS) || 300);    // v14: antes não guardava nenhuma
+const lastBackupComposition = {};
+const lastRestoreComposition = {};
 const BACKUP_FORCE_REFRESH_MS = 6 * 60 * 60 * 1000; // mesmo sem mudança, reenvia a cada 6 h (garante que a nuvem tem uma cópia)
 const netStats = { backupBytes: 0, backupCount: 0, backupSkippedUnchanged: 0, webhookBytes: 0, webhookCount: 0 };
 const pendingSendCount = {};
@@ -829,14 +833,18 @@ async function executeLeanBackupToSupabase(unitId, authFolder, opts = {}) {
         .sort((a, b) => b.mtime - a.mtime)
         .slice(0, limit);
 
+    // v14: a cópia antiga guardava só 60 sessões e NENHUMA chave de primeiro contato (pre-key). Depois de um reinício (deploy/queda),
+    // o servidor do WhatsApp ainda oferecia essas chaves a clientes novos e o gateway não as tinha mais => primeira mensagem ilegível.
+    // Agora guarda também todas as pre-key (arquivos minúsculos) e mais sessões.
     const recentKeyFiles = newestFiles(
       (f) => f !== 'creds.json' && (f.startsWith('session-') || f.startsWith('app-state-sync-key-')),
-      60
+      BACKUP_MAX_SESSIONS
     );
+    const preKeyFiles = newestFiles((f) => f.startsWith('pre-key-'), BACKUP_MAX_PREKEYS);
     // v10: mapa LID→telefone do Baileys (arquivos minúsculos) sobrevive ao deploy
     const lidFiles = newestFiles((f) => f.startsWith('lid-mapping-'), 200);
 
-    for (const item of [...recentKeyFiles, ...lidFiles]) {
+    for (const item of [...recentKeyFiles, ...preKeyFiles, ...lidFiles]) {
       try {
         snapshot[item.name] = fs.readFileSync(item.fullPath, 'utf-8');
       } catch {}
@@ -889,6 +897,15 @@ async function executeLeanBackupToSupabase(unitId, authFolder, opts = {}) {
       lastBackupOkAt[unitId] = Date.now();
       netStats.backupBytes += backupBody.length;
       netStats.backupCount++;
+      const snapNames = Object.keys(snapshot);
+      lastBackupComposition[unitId] = {
+        sessions: snapNames.filter((k) => k.startsWith('session-')).length,
+        pre_keys: snapNames.filter((k) => k.startsWith('pre-key-')).length,
+        app_state_keys: snapNames.filter((k) => k.startsWith('app-state-sync-key-')).length,
+        lid_mappings: snapNames.filter((k) => k.startsWith('lid-mapping-')).length,
+        kb: Math.round(backupBody.length / 1024),
+        at: new Date().toISOString()
+      };
       lastBackupResult = `ok_lean (${Object.keys(snapshot).length} cloud / ${allFiles.length} local, ${Math.round(backupBody.length / 1024)} KB at ${new Date().toISOString()})`;
     }
   } catch (err) {
@@ -943,6 +960,13 @@ async function restoreFolderFromSupabase(unitId, authFolder) {
         fs.writeFileSync(path.join(authFolder, path.basename(fileName)), content, 'utf-8');
       }
     }
+    const names = Object.keys(snapshot);
+    lastRestoreComposition[unitId] = {
+      files: names.length,
+      sessions: names.filter((k) => k.startsWith('session-')).length,
+      pre_keys: names.filter((k) => k.startsWith('pre-key-')).length,
+      at: new Date().toISOString()
+    };
     lastBackupResult = `restored (${Object.keys(snapshot).length} files)`;
     return true;
   } catch (err) {
@@ -1911,6 +1935,7 @@ app.get('/status', (req, res) => {
     silence_watchdog: { auto_restart: SILENCE_AUTO_RESTART, silence_min: SILENCE_RESTART_MIN, cooldown_min: SILENCE_COOLDOWN_MIN, business_hours_br: SILENCE_BUSINESS_HOURS },
     lid_mappings_in_memory: lidToPhoneMap.size,
     last_cloud_backup: lastBackupResult,
+    backup_composition: { last_backup: lastBackupComposition, last_restore: lastRestoreComposition, max_sessions: BACKUP_MAX_SESSIONS, max_prekeys: BACKUP_MAX_PREKEYS },
     last_auto_fup_cron: lastAutoFupTriggerResult,
     active_sessions: Object.keys(sessions).length,
     webhook_url_configured: WEBHOOK_URL,
